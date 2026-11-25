@@ -26,7 +26,7 @@ class RunOptions:
     cpus: float = 16
     install_timeout: int = 1800          # per install attempt, seconds
     measure_timeout: int = 4 * 3600      # whole measure container, seconds
-    mutation_timeout: int = 900         # StrykerJS only
+    mutation_timeout: int = 3600         # StrykerJS only
     max_mutate_files: int = 40
     stryker_concurrency: int = 2
     skip_mutation: bool = False

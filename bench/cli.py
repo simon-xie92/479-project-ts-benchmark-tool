@@ -271,7 +271,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--results", default="results")
     s.add_argument("--image", default="ts-bench:latest")
     s.add_argument("--only", nargs="*", help="owner/name or unit id filter (unit = owner__name[@version])")
-    s.add_argument("--jobs", type=int, default=1)
+    s.add_argument("--jobs", type=int, default=2)
     s.add_argument("--memory", default="8g")
     s.add_argument("--cpus", type=float, default=4.0)
     s.add_argument("--install-timeout", type=int, default=1800)
