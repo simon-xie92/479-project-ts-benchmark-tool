@@ -319,9 +319,8 @@ files, `node_modules` and other packages of a monorepo are excluded), so every p
 6. **ESLint ignores each repo's own config and inline `eslint-disable`s**, so counts are comparable.
    Type-aware rules are off (they need a working program per repo).
 
-## Threats to validity (put these in your report)
+## Threats to validity
 
-* **n ≈ 10 per group**: use medians + Cliff's δ; p-values are descriptive. Holm correction is applied.
 * **Environment noise in `tsc`**: a failed install produces hundreds of "cannot find module" errors.
   `tsc_env_suspect` / `tsc_errors_excl_env_per_kloc` separate these; also filter on `install_ok`.
 * **tsc version**: using each project's own TypeScript measures "compiles as its authors intended"; a fixed
