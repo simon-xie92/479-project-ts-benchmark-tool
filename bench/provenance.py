@@ -168,7 +168,8 @@ def check_row(row: dict[str, Any], info: dict[str, Any], *, human_before: str = 
     if info["ts_test_files"] == 0:
         warns.append("no TypeScript test files found")
     if not info["test_runner"]:
-        warns.append("test runner not detected / unsupported by StrykerJS -> no mutation score")
+        warns.append("test runner not detected: coverage will be attempted with c8 around `npm test` (works for Node-based runners "
+                     "that run code in the main process; not for Jest/Vitest-like sandboxes)")
     evidence = info["llm_commits"] > 0 or bool(info["marker_files"])
     if group == "llm" and not evidence:
         warns.append("labelled llm but no LLM trailers/marker files up to this commit: note your evidence in `notes`")

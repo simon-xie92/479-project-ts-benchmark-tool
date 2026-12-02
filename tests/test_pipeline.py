@@ -94,15 +94,24 @@ class OtherParsers(unittest.TestCase):
         self.assertEqual((r["pct_lines"], r["clones"], r["pct_tokens"]), (5, 4, 6.67))
         self.assertIsNone(parsers.parse_jscpd({})["pct_lines"])
 
-    def test_stryker(self):
-        statuses = ["Killed"] * 6 + ["Timeout"] + ["Survived"] * 2 + ["NoCoverage"] + ["CompileError"] * 4 + ["Ignored"]
-        rep = {"files": {"src/a.ts": {"mutants": [{"status": s} for s in statuses]}},
-               "testFiles": {"a.test.ts": {"tests": [{}, {}, {}]}}}
-        r = parsers.parse_stryker(rep)
-        self.assertEqual(r["mutation_score"], 70.0)           # 7 / (7 + 3)
-        self.assertEqual(r["mutation_score_covered"], 77.78)  # 7 / (7 + 2)
-        self.assertEqual((r["invalid"], r["ignored"], r["n_tests"]), (4, 1, 3))
-        self.assertIsNone(parsers.parse_stryker({})["mutation_score"])
+    def test_coverage_summary(self):
+        cov = lambda c, t: {"covered": c, "total": t}  # noqa: E731
+        summary = {
+            "total": {"statements": cov(99, 99)},                                   # ignored: recomputed below
+            "/w/src/a.ts": {"statements": cov(8, 10), "branches": cov(2, 4), "functions": cov(3, 3), "lines": cov(8, 10)},
+            "/w/src/b.tsx": {"statements": cov(0, 10), "branches": {"total": 0, "covered": 0, "pct": "Unknown"},
+                             "functions": cov(0, 2), "lines": cov(0, 10)},
+            "/w/src/a.test.ts": {"statements": cov(50, 50)}, "/w/src/types.d.ts": {"statements": cov(9, 9)},
+            "/w/jest.config.js": {"statements": cov(5, 5)}, "/other/pkg/src/x.ts": {"statements": cov(7, 7)},
+            "/w/node_modules/x/index.ts": {"statements": cov(7, 7)},
+        }
+        r = parsers.parse_coverage_summary(summary, "/w")
+        self.assertEqual((r["files_reported"], r["files_uncovered"]), (2, 1))       # only production TS inside the root
+        self.assertEqual((r["statements_pct"], r["branches_pct"], r["functions_pct"]), (40.0, 50.0, 60.0))
+        self.assertEqual((r["statements_covered"], r["statements_total"]), (8, 20))
+        empty = parsers.parse_coverage_summary({"/w/src/c.ts": {"statements": cov(0, 0), "branches": cov(0, 0)}}, "/w")
+        self.assertIsNone(empty["branches_pct"])                                    # nothing to count is None, not 100 %
+        self.assertEqual(parsers.parse_coverage_summary({}, "/w")["files_reported"], 0)
 
     def test_runner_detection(self):
         d = parsers.detect_test_runner
@@ -110,7 +119,11 @@ class OtherParsers(unittest.TestCase):
         self.assertEqual(d({"scripts": {"test": "npm run build && jest --ci"}}), "jest")
         self.assertEqual(d({"devDependencies": {"ts-jest": "29"}}), "jest")
         self.assertEqual(d({"devDependencies": {"mocha": "10"}}), "mocha")
-        self.assertIsNone(d({"scripts": {"test": "node --test"}}))
+        self.assertEqual(d({"scripts": {"test": "node --test dist"}}), "node:test")
+        self.assertEqual(d({"devDependencies": {"ava": "6"}}), "ava")
+        self.assertEqual(d({}, ["jest.config.ts"]), "jest")                         # config file as the last resort
+        self.assertEqual(d({}, [".mocharc.json"]), "mocha")
+        self.assertIsNone(d({"scripts": {"test": "react-scripts test"}}))
         self.assertIsNone(d({}))
 
     def test_paths(self):
@@ -207,11 +220,13 @@ class Analysis(unittest.TestCase):
                        "tsc": {"errors": err, "env_suspect_errors": 0, "clean": err == 0},
                        "eslint": {"total": 40, "cyclomatic": {"mean": cyc, "functions": 50}, "by_plugin": {"sonarjs": 3}},
                        "duplication": {"pct_lines": 2.5}, "tests": {"status": "pass"},
-                       "mutation": {"mutation_score": 60.0 + i, "files_mutated": 5}}
+                       "coverage": {"statements_pct": 60.0 + i, "branches_pct": 50.0 + i, "functions_pct": 70.0 + i,
+                                    "engine": "istanbul", "files_reported": 4}}
                 rows.append(analyze.flatten(res, {"slug": f"{g}{i}", "group": g}))
         df = pd.DataFrame(rows)
         self.assertEqual(df.loc[0, "tsc_errors_per_kloc"], 1.5)
-        self.assertEqual(df.loc[0, "mutation_status"], "ok")
+        self.assertEqual((df.loc[0, "cov_status"], df.loc[0, "cov_engine"]), ("ok", "istanbul"))
+        self.assertEqual(df.loc[0, "cov_branches"], 50.0)
         cmp = analyze.compare_groups(df).set_index("metric")
         self.assertEqual(cmp.loc["cyc_mean", "effect"], "large")
         self.assertGreater(cmp.loc["cyc_mean", "cliffs_delta"], 0.9)
@@ -239,37 +254,11 @@ class ContainerHelpers(unittest.TestCase):
         self.assertEqual(cm.step(boom)["status"], "error")
         self.assertEqual(cm.step(lambda: {"a": 1})["status"], "ok")
 
-    def test_mutation_file_selection_is_deterministic_and_skips_tests(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            w = Path(tmp)
-            (w / "src" / "__tests__").mkdir(parents=True)
-            for i in range(10):
-                (w / "src" / f"m{i}.ts").write_text("x")
-            (w / "src" / "m0.test.ts").write_text("x")
-            (w / "src" / "types.d.ts").write_text("x")
-            (w / "src" / "__tests__" / "t.ts").write_text("x")
-            all_files, total = cm.select_mutation_files(w, 100)
-            self.assertEqual((len(all_files), total), (10, 10))
-            a, _ = cm.select_mutation_files(w, 4)
-            b, _ = cm.select_mutation_files(w, 4)
-            self.assertEqual(a, b)
-            self.assertEqual(len(a), 4)
-
-    def test_mutation_skip_reasons(self):
-        class A:
-            skip_mutation = False
-            max_mutate_files = 10
-            stryker_concurrency = 1
-            mutation_timeout = 10
-        w = Path(".")
-        self.assertIn("baseline", cm.measure_mutation(w, {"status": "fail"}, {}, A)["reason"])
-        self.assertIn("unsupported", cm.measure_mutation(w, {"status": "pass", "runner": "ava"}, {}, A)["reason"])
-
     def test_docker_cmd(self):
         cmd = runner.docker_cmd("img", Path("/r"), Path("/o"), "measure", subdir="pkg/a", name="n",
-                                memory="8g", cpus=4, network=False, extra=["--skip-mutation"])
+                                memory="8g", cpus=4, network=False, extra=["--skip-tests"])
         self.assertIn("--network", cmd)
-        self.assertEqual(cmd[-4:], ["measure", "--subdir", "pkg/a", "--skip-mutation"])
+        self.assertEqual(cmd[-4:], ["measure", "--subdir", "pkg/a", "--skip-tests"])
         self.assertNotIn("--network", runner.docker_cmd("img", Path("/r"), Path("/o"), "install", subdir="", name="n",
                                                         memory="8g", cpus=4, network=True, extra=[]))
 

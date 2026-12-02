@@ -82,7 +82,8 @@ def synthetic(n_per=8, llm_worse=True, seed=0):
                          "eslint_lint_per_kloc": 5 + 10 * bad + rng.random() * 3,
                          "eslint_smells_per_kloc": 1 + 2 * bad + rng.random(),
                          "cyc_mean": 2 + bad + rng.random() * 0.5, "cyc_share_gt10": 0.02 + 0.05 * bad + rng.random() * 0.01,
-                         "dup_pct_lines": 2 + 3 * bad + rng.random(), "mutation_score": 70 - 20 * bad + rng.random() * 5})
+                         "dup_pct_lines": 2 + 3 * bad + rng.random(), "cov_statements": 70 - 20 * bad + rng.random() * 5,
+                         "cov_branches": 60 - 20 * bad + rng.random() * 5, "cov_functions": 75 - 20 * bad + rng.random() * 5})
     return pd.DataFrame(rows)
 
 
@@ -97,7 +98,8 @@ class Score(unittest.TestCase):
     def test_scores_rank_good_above_bad_and_handle_missing(self):
         df = synthetic()
         df.loc[0, "install_ok"] = False                  # not scored at all
-        df.loc[1, "mutation_score"] = np.nan             # static score only
+        for c in ("cov_statements", "cov_branches", "cov_functions"):
+            df.loc[1, c] = np.nan                        # no coverage data: static score only
         out = score.add_scores(df)
         self.assertTrue(np.isnan(out.loc[0, "score_static"]))
         self.assertFalse(np.isnan(out.loc[1, "score_static"]))
@@ -127,12 +129,13 @@ class Score(unittest.TestCase):
         # no real difference -> the sign of the effect should flip with the weights
         mixed = synthetic()
         mixed["eslint_lint_per_kloc"] = mixed["eslint_lint_per_kloc"].iloc[::-1].to_numpy()
-        mixed["mutation_score"] = mixed["mutation_score"].iloc[::-1].to_numpy()
+        for c in ("cov_statements", "cov_branches", "cov_functions"):
+            mixed[c] = mixed[c].iloc[::-1].to_numpy()
         s2 = score.weight_sensitivity(score.add_scores(mixed), "human", "llm", n=200).set_index("score")
         self.assertLess(s2.loc["score_full", "share_human_higher"], 1.0)
 
 
-def write_unit(root, uid, *, group, cohort, repo, version, commit_date, cyc, errors, mutation=None):
+def write_unit(root, uid, *, group, cohort, repo, version, commit_date, cyc, errors, coverage=None):
     d = Path(root) / uid
     d.mkdir(parents=True)
     result = {"install": {"status": "ok"},
@@ -141,7 +144,8 @@ def write_unit(root, uid, *, group, cohort, repo, version, commit_date, cyc, err
               "eslint": {"total": 40, "errors": 30, "warnings": 10, "by_plugin": {"sonarjs": 8},
                          "cyclomatic": {"mean": cyc, "functions": 50, "share_gt10": 0.05, "p90": 8, "median": 2, "max": 20}},
               "duplication": {"pct_lines": 3.0}, "tests": {"status": "pass", "runner": "jest"},
-              "mutation": {"mutation_score": mutation, "files_mutated": 4} if mutation is not None else {"status": "skipped"}}
+              "coverage": {"statements_pct": coverage, "branches_pct": coverage - 10, "functions_pct": coverage + 5,
+                           "engine": "istanbul", "files_reported": 4} if coverage is not None else {"status": "skipped"}}
     meta = {"slug": uid, "repo": repo, "group": group, "cohort": cohort, "version": version, "commit_date": commit_date,
             "provenance": {"first_commit": "2023-01-01T00:00:00+00:00", "llm_share": 0.8}}
     (d / "result.json").write_text(json.dumps(result))
@@ -171,12 +175,12 @@ class Versions(unittest.TestCase):
             rng = np.random.default_rng(1)
             for i in range(5):                               # human projects
                 write_unit(rd, f"h__{i}", group="human", cohort="human", repo=f"h/{i}", version="",
-                           commit_date="2020-01-01T00:00:00+00:00", cyc=2 + rng.random(), errors=0, mutation=70 + i)
+                           commit_date="2020-01-01T00:00:00+00:00", cyc=2 + rng.random(), errors=0, coverage=70 + i)
             for i in range(5):                               # LLM projects, two versions each
                 write_unit(rd, f"l__{i}@early", group="llm", cohort="llm-2023", repo=f"l/{i}", version="early",
-                           commit_date="2023-06-01T00:00:00+00:00", cyc=3 + rng.random(), errors=4 + i, mutation=50 + i)
+                           commit_date="2023-06-01T00:00:00+00:00", cyc=3 + rng.random(), errors=4 + i, coverage=50 + i)
                 write_unit(rd, f"l__{i}@late", group="llm", cohort="llm-2025", repo=f"l/{i}", version="late",
-                           commit_date="2025-06-01T00:00:00+00:00", cyc=4 + rng.random(), errors=1 + i % 2, mutation=60 + i)
+                           commit_date="2025-06-01T00:00:00+00:00", cyc=4 + rng.random(), errors=1 + i % 2, coverage=60 + i)
             analyze.main(str(rd), compares=[("llm-2023", "llm-2025")], weights={"tests": 2})
             for f in ("summary.csv", "stats_human_vs_llm.csv", "scores_human_vs_llm.csv", "weight_sensitivity_human_vs_llm.csv",
                       "stats_llm-2023_vs_llm-2025.csv", "stats_versions.csv", "figures/metrics.png", "figures/scores.png",

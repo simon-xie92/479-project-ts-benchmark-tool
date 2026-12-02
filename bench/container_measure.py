@@ -9,9 +9,9 @@ in the result JSON and never prevents the other tools from running.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -28,7 +28,7 @@ REPO_ROOT = Path(os.environ.get("BENCH_REPO", "/work/repo"))
 RESULTS = Path(os.environ.get("BENCH_RESULTS", "/results"))
 
 LOG_TAIL = 3000
-EXCLUDE_DIRS = "node_modules,dist,build,coverage,.git,.stryker-tmp,out,.next,reports"
+EXCLUDE_DIRS = "node_modules,dist,build,coverage,.git,out,.next,reports"
 
 
 # --------------------------------------------------------------------------- #
@@ -98,12 +98,108 @@ def find_local_bin(name: str, work: Path) -> Path | None:
 # phase 1: install
 # --------------------------------------------------------------------------- #
 
-def detect_pm(d: Path) -> str:
+def detect_package_manager(d: Path, pkg: dict) -> dict[str, Any]:
+    """Which package manager the project uses, and whether corepack is needed to get the right version.
+
+    The image ships npm 10, pnpm 9 and Yarn 1.  Yarn Berry (2+) and pinned pnpm/yarn versions (the
+    `packageManager` field) are obtained through corepack, which needs network: install phase only.
+    """
+    name, _, ver = str(pkg.get("packageManager") or "").partition("@")
+    ver = ver.split("+")[0]
     if (d / "pnpm-lock.yaml").exists():
-        return "pnpm"
-    if (d / "yarn.lock").exists():
-        return "yarn"
-    return "npm"
+        pm = "pnpm"
+    elif (d / "yarn.lock").exists():
+        pm = "yarn"
+    elif name in ("pnpm", "yarn"):
+        pm = name
+    else:
+        pm = "npm"
+    berry = False
+    if pm == "yarn":
+        lock = d / "yarn.lock"
+        head = lock.read_text(errors="replace")[:2000] if lock.exists() else ""
+        major = ver.split(".")[0]
+        berry = (d / ".yarnrc.yml").exists() or "__metadata:" in head or (name == "yarn" and major.isdigit() and int(major) >= 2)
+    corepack = name == pm and pm in ("pnpm", "yarn") and not (pm == "yarn" and not berry)
+    return {"pm": pm, "berry": berry, "corepack": corepack, "pm_version": ver}
+
+
+def _attempt(cmd: list[str], env: dict[str, str] | None = None, no_scripts: bool = False) -> dict[str, Any]:
+    return {"cmd": cmd, "env": env or {}, "no_scripts": no_scripts}
+
+
+def install_attempts(d: Path, info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Ordered install strategies, strictest first. The last one skips lifecycle scripts.
+
+    Skipping scripts matters because a failing `prepare`/`postinstall` (native build, `npm run build` of a
+    project that does not compile, husky...) would otherwise turn "does not build" into "cannot be measured at all".
+    tsc, ESLint and the duplication/complexity metrics do not need scripts to have run.
+    """
+    npm_flags = ["--no-audit", "--no-fund", "--loglevel=error"]
+    has_lock = any((d / f).exists() for f in ("package-lock.json", "npm-shrinkwrap.json"))
+    npm_tail = [_attempt(["npm", "install", "--legacy-peer-deps", *npm_flags]),
+                _attempt(["npm", "install", "--legacy-peer-deps", "--ignore-scripts", *npm_flags], no_scripts=True)]
+    pm = info["pm"]
+    if pm == "pnpm":
+        native = [_attempt(["pnpm", "install", "--frozen-lockfile"]),
+                  _attempt(["pnpm", "install", "--no-frozen-lockfile"]),
+                  _attempt(["pnpm", "install", "--no-frozen-lockfile", "--ignore-scripts"], no_scripts=True)]
+    elif pm == "yarn" and info["berry"]:
+        mutable = {"YARN_ENABLE_IMMUTABLE_INSTALLS": "false"}  # Berry is immutable by default when CI=true
+        native = [_attempt(["yarn", "install", "--immutable"]),
+                  _attempt(["yarn", "install"], mutable),
+                  _attempt(["yarn", "install", "--mode=skip-build"], mutable, no_scripts=True)]
+    elif pm == "yarn":
+        eng = ["--non-interactive", "--ignore-engines"]  # Yarn 1 enforces `engines`; npm only warns
+        native = [_attempt(["yarn", "install", "--frozen-lockfile", *eng]),
+                  _attempt(["yarn", "install", *eng]),
+                  _attempt(["yarn", "install", *eng, "--ignore-scripts"], no_scripts=True)]
+    else:
+        return [_attempt(["npm", "ci" if has_lock else "install", *npm_flags]), *npm_tail]
+    return native + npm_tail
+
+
+def pm_env(install: dict[str, Any]) -> dict[str, str]:
+    """Environment that makes the corepack-managed package manager (and Berry's linker) usable again later,
+    e.g. in the offline measure phase where a test script may call `yarn`."""
+    env: dict[str, str] = {}
+    shim = RESULTS / ".pm-bin"
+    if install.get("corepack") and shim.exists():
+        env.update({"PATH": f"{shim}{os.pathsep}{os.environ.get('PATH', '')}", "COREPACK_HOME": str(RESULTS / ".corepack"),
+                    "COREPACK_ENABLE_NETWORK": "0", "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"})
+    if install.get("berry"):
+        env.update({"YARN_NODE_LINKER": "node-modules", "YARN_ENABLE_TELEMETRY": "0"})  # Plug'n'Play has no node_modules for our tools
+    return env
+
+
+def provider_add_command(info: dict[str, Any], d: Path, spec: str) -> list[str]:
+    """Add one dev dependency with the project's own package manager."""
+    pm, workspaces = info["pm"], bool((read_json(d / "package.json", {}) or {}).get("workspaces"))
+    if pm == "pnpm":
+        return ["pnpm", "add", "-D", "--ignore-scripts", *(["-w"] if (d / "pnpm-workspace.yaml").exists() else []), spec]
+    if pm == "yarn" and info["berry"]:
+        return ["yarn", "add", "--dev", spec]
+    if pm == "yarn":
+        return ["yarn", "add", "--dev", "--ignore-scripts", "--ignore-engines", "--non-interactive", *(["-W"] if workspaces else []), spec]
+    return ["npm", "install", "--no-save", "--no-audit", "--no-fund", "--loglevel=error", "--legacy-peer-deps", spec]
+
+
+def ensure_vitest_coverage(install_dir: Path, work: Path, info: dict[str, Any], env: dict[str, str], timeout: int) -> dict[str, Any]:
+    """Vitest cannot collect coverage without @vitest/coverage-v8 (same version as vitest), and the measure phase is
+    offline, so fetch it now.  Best effort: failure never changes the install status."""
+    pkgs = [read_json(d / "package.json", {}) or {} for d in (install_dir, work)]
+    if not any(parsers.detect_test_runner(p) == "vitest" for p in pkgs):
+        return {"status": "n/a"}
+    if find_module_dir("@vitest/coverage-v8", work):
+        return {"status": "present"}
+    vdir = find_module_dir("vitest", work)
+    ver = (read_json(vdir / "package.json", {}) or {}).get("version") if vdir else None
+    if not ver:
+        return {"status": "skipped", "reason": "vitest not found in node_modules"}
+    cmd = provider_add_command(info, install_dir, f"@vitest/coverage-v8@{ver}")
+    r = run(cmd, install_dir, timeout, env={**env, **({"YARN_ENABLE_IMMUTABLE_INSTALLS": "false"} if info["berry"] else {})})
+    ok = r["returncode"] == 0
+    return {"status": "installed" if ok else "failed", "version": ver, "cmd": " ".join(cmd), "error": "" if ok else tail(r["stderr"], 400)}
 
 
 def do_install(subdir: str, timeout: int) -> dict[str, Any]:
@@ -112,31 +208,43 @@ def do_install(subdir: str, timeout: int) -> dict[str, Any]:
     if not (install_dir / "package.json").exists():
         return {"status": "no_package_json"}
 
-    npm_flags = ["--no-audit", "--no-fund", "--loglevel=error"]
-    has_lock = any((install_dir / f).exists() for f in ("package-lock.json", "npm-shrinkwrap.json"))
-    npm_first = ["npm", "ci" if has_lock else "install", *npm_flags]
-    npm_legacy = ["npm", "install", "--legacy-peer-deps", *npm_flags]
-    pm = detect_pm(install_dir)
-    attempts = {
-        "pnpm": [["pnpm", "install", "--frozen-lockfile"], ["pnpm", "install", "--no-frozen-lockfile"], npm_legacy],
-        "yarn": [["yarn", "install", "--frozen-lockfile", "--non-interactive"], ["yarn", "install", "--non-interactive"], npm_legacy],
-        "npm": [npm_first, npm_legacy],
-    }[pm]
+    pkg = read_json(install_dir / "package.json", {}) or {}
+    info = detect_package_manager(install_dir, pkg)
+    base_env: dict[str, str] = {"YARN_ENABLE_TELEMETRY": "0"}
+    corepack_error = ""
+    if info["corepack"]:
+        shim = RESULTS / ".pm-bin"
+        shim.mkdir(parents=True, exist_ok=True)
+        r = run(["corepack", "enable", "--install-directory", shim, info["pm"]], install_dir, 120,
+                env={"COREPACK_HOME": str(RESULTS / ".corepack")})
+        if r["returncode"] == 0:
+            base_env.update({"PATH": f"{shim}{os.pathsep}{os.environ.get('PATH', '')}",
+                             "COREPACK_HOME": str(RESULTS / ".corepack"), "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"})
+        else:
+            info["corepack"] = False
+            corepack_error = tail(r["stderr"], 300)
+    if info["berry"]:
+        base_env["YARN_NODE_LINKER"] = "node-modules"
 
     log: list[dict] = []
     t0 = time.time()
-    ok = False
-    for cmd in attempts:
-        r = run(cmd, install_dir, timeout)
-        log.append({"cmd": " ".join(cmd), "returncode": r["returncode"], "timed_out": r["timed_out"],
+    status = "failed"
+    for att in install_attempts(install_dir, info):
+        r = run(att["cmd"], install_dir, timeout, env={**base_env, **att["env"]})
+        log.append({"cmd": " ".join(att["cmd"]), "returncode": r["returncode"], "timed_out": r["timed_out"],
                     "seconds": r["seconds"], "stderr_tail": tail(r["stderr"], 1500)})
         if r["returncode"] == 0:
-            ok = True
+            status = "ok_no_scripts" if att["no_scripts"] else "ok"
             break
         if r["timed_out"]:
+            status = "timeout"
             break
-    return {"status": "ok" if ok else "failed", "package_manager": pm, "install_dir": str(install_dir),
-            "attempts": log, "total_seconds": round(time.time() - t0, 1)}
+    coverage_provider = (ensure_vitest_coverage(install_dir, work, info, base_env, timeout)
+                         if status in ("ok", "ok_no_scripts") else {"status": "skipped"})
+    return {"status": status, "package_manager": info["pm"], "berry": info["berry"], "corepack": info["corepack"],
+            "coverage_provider": coverage_provider,
+            "pm_version": info["pm_version"], "corepack_error": corepack_error, "scripts_skipped": status == "ok_no_scripts",
+            "install_dir": str(install_dir), "attempts": log, "total_seconds": round(time.time() - t0, 1)}
 
 
 # --------------------------------------------------------------------------- #
@@ -157,7 +265,7 @@ def _write_fallback_tsconfig(work: Path) -> Path:
             "moduleResolution": "node", "esModuleInterop": True, "resolveJsonModule": True, "jsx": "react-jsx",
         },
         "include": ["**/*.ts", "**/*.tsx"],
-        "exclude": ["node_modules", "dist", "build", "coverage", "out", ".stryker-tmp"],
+        "exclude": ["node_modules", "dist", "build", "coverage", "out"],
     }
     path = work / "tsconfig.bench.generated.json"
     path.write_text(json.dumps(cfg, indent=2))
@@ -220,7 +328,7 @@ def measure_duplication(work: Path) -> dict[str, Any]:
     out_dir = RESULTS / "jscpd"
     shutil.rmtree(out_dir, ignore_errors=True)
     ignore = ",".join([
-        "**/node_modules/**", "**/dist/**", "**/build/**", "**/coverage/**", "**/.stryker-tmp/**",
+        "**/node_modules/**", "**/dist/**", "**/build/**", "**/coverage/**",
         "**/*.d.ts", "**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/__mocks__/**", "**/test/**", "**/tests/**",
     ])
     cmd = [NODE_BIN / "jscpd", "--silent", "--reporters", "json", "--output", out_dir,
@@ -235,85 +343,151 @@ def measure_duplication(work: Path) -> dict[str, Any]:
     return parsers.parse_jscpd(report)
 
 
-def measure_tests(work: Path) -> dict[str, Any]:
+def test_command(pkg: dict[str, Any], cpus: float = 0) -> list[str]:
+    """Plain `npm test`, capping Jest's worker count at the container's CPU budget.
+
+    A container limited with --cpus still *sees* every host core, so Jest starts (cores - 1) workers of a few
+    hundred MB each and can exhaust the memory limit.  The flag is only appended when the script's last command is
+    plainly jest, because npm appends extra arguments to whatever command comes last.
+    """
+    cmd = ["npm", "test", "--silent"]
+    script = str((pkg.get("scripts") or {}).get("test", ""))
+    last = re.split(r"&&|\|\||;", script)[-1]
+    if cpus and re.search(r"\bjest\b", last) and "|" not in last and not re.search(r"maxWorkers|runInBand|\s-i\b|\s-w\b", script):
+        cmd += ["--", f"--maxWorkers={max(1, int(cpus))}"]
+    return cmd
+
+
+# --------------------------------------------------------------------------- #
+# coverage: statements / branches / functions, collected during the one test run
+# --------------------------------------------------------------------------- #
+
+TS_EXT = "{ts,tsx,mts,cts}"
+COVERAGE_EXCLUDES = ["**/*.d.ts", "**/*.{test,spec}.{ts,tsx,mts,cts,js,jsx}", "**/__tests__/**", "**/__mocks__/**",
+                     "**/node_modules/**", "**/dist/**", "**/build/**", "**/coverage/**"]
+
+
+def source_roots(work: Path) -> list[str]:
+    roots = [r for r in ("src", "lib", "app") if (work / r).is_dir()]
+    roots += [pat for pat in ("packages/*/src", "apps/*/src") if any(p.is_dir() for p in work.glob(pat))]
+    return roots
+
+
+def find_module_dir(name: str, work: Path) -> Path | None:
+    d = work
+    while True:
+        cand = d / "node_modules" / name
+        if cand.is_dir():
+            return cand
+        if d == REPO_ROOT or d == d.parent:
+            return None
+        d = d.parent
+
+
+def _last_command_is(script: str, word: str) -> bool:
+    last = re.split(r"&&|\|\||;", script)[-1]
+    return bool(re.search(rf"\b{word}\b", last)) and "|" not in last
+
+
+def coverage_plan(work: Path, pkg: dict[str, Any], runner: str | None, cpus: float, cov_dir: Path, v8_dir: Path) -> dict[str, Any]:
+    """How to run the test suite so that it also writes an istanbul `coverage-summary.json`.
+
+    Three engines, because "plain c8 around the test command" only works for code that runs in the main
+    Node context. Jest and Vitest execute test code inside a sandbox where c8 sees nothing, so they use
+    their own integrations:
+      jest    built-in Istanbul instrumentation (works for every Jest version and any TS transformer)
+      vitest  built-in V8 coverage (@vitest/coverage-v8, fetched during the install phase)
+      other   c8 (V8 coverage) wrapped around `npm test`: mocha, jasmine, node:test, ava, tap, unknown...
+    Returns {cmd, engine, mode, env, reason}; `cmd` is None when no coverage run is possible.
+    """
+    script = str((pkg.get("scripts") or {}).get("test", ""))
+    n = max(1, int(cpus)) if cpus else 0
+    roots = source_roots(work)
+    include = [f"{r}/**/*.{TS_EXT}" for r in roots] or [f"**/*.{TS_EXT}"]
+    plan: dict[str, Any] = {"cmd": None, "engine": None, "mode": None, "env": {}, "reason": ""}
+
+    if runner == "jest":
+        flags = ["--coverage", "--coverageReporters=json-summary", f"--coverageDirectory={cov_dir}",
+                 "--coverageThreshold={}",   # a project's own threshold must not turn passing tests into a failure
+                 *[f"--collectCoverageFrom={g}" for g in include], *[f"--collectCoverageFrom=!{g}" for g in COVERAGE_EXCLUDES]]
+        if n and not re.search(r"maxWorkers|runInBand|\s-i\b|\s-w\b", script):
+            flags.append(f"--maxWorkers={n}")
+        if _last_command_is(script, "jest"):
+            return {**plan, "engine": "istanbul", "mode": "script", "cmd": ["npm", "test", "--silent", "--", *flags]}
+        binary = find_local_bin("jest", work)
+        if binary:
+            return {**plan, "engine": "istanbul", "mode": "direct", "cmd": [str(binary), *flags]}
+        return {**plan, "reason": "jest: cannot append coverage flags to the test script and no local jest binary found"}
+
+    if runner == "vitest":
+        if not find_module_dir("@vitest/coverage-v8", work):
+            return {**plan, "reason": "vitest: @vitest/coverage-v8 is not installed (install phase could not add it)"}
+        flags = ["--coverage.enabled=true", "--coverage.provider=v8", "--coverage.reporter=json-summary",
+                 f"--coverage.reportsDirectory={cov_dir}", "--coverage.reportOnFailure=true",
+                 *[f"--coverage.include={g}" for g in include], *[f"--coverage.exclude={g}" for g in COVERAGE_EXCLUDES],
+                 *[f"--coverage.thresholds.{m}=0" for m in ("lines", "statements", "functions", "branches")]]
+        env = {"VITEST_MAX_THREADS": str(n), "VITEST_MAX_FORKS": str(n)} if n else {}
+        if _last_command_is(script, "vitest"):
+            return {**plan, "engine": "v8", "mode": "script", "env": env, "cmd": ["npm", "test", "--silent", "--", *flags]}
+        binary = find_local_bin("vitest", work)
+        if binary:
+            return {**plan, "engine": "v8", "mode": "direct", "env": env, "cmd": [str(binary), "run", *flags]}
+        return {**plan, "reason": "vitest: cannot append coverage flags to the test script and no local vitest binary found"}
+
+    c8 = NODE_BIN / "c8"
+    cmd = [str(c8), "--reporter=json-summary", f"--reports-dir={cov_dir}", f"--temp-directory={v8_dir}", "--clean", "--all",
+           "--exclude-after-remap", *[f"--extension=.{e}" for e in ("ts", "tsx", "mts", "cts")],
+           *[f"--include={r}/**" for r in roots], *[f"--exclude={g}" for g in COVERAGE_EXCLUDES], "--", *test_command(pkg, cpus)]
+    return {**plan, "engine": "c8", "mode": "wrapper", "cmd": cmd}
+
+
+def measure_tests(work: Path, install: dict[str, Any] | None = None, cpus: float = 0, skip: bool = False) -> dict[str, Any]:
+    """Run the project's tests ONCE, with coverage collection switched on. Writes coverage/coverage-summary.json."""
+    if skip:
+        return {"status": "skipped", "reason": "disabled (--skip-tests)"}
     pkg = read_json(work / "package.json", {}) or {}
     script = (pkg.get("scripts") or {}).get("test", "")
-    runner = parsers.detect_test_runner(pkg)
+    runner = parsers.detect_test_runner(pkg, [p.name for p in work.iterdir()] if work.is_dir() else [])
     if not script or "no test specified" in script:
         return {"status": "no_test_script", "runner": runner}
-    r = run(["npm", "test", "--silent"], work, 1800, env={"CI": "true"})
+    cov_dir, v8_dir = RESULTS / "coverage", RESULTS / "v8-tmp"
+    shutil.rmtree(cov_dir, ignore_errors=True)
+    shutil.rmtree(v8_dir, ignore_errors=True)
+    plan = coverage_plan(work, pkg, runner, cpus, cov_dir, v8_dir)
+    cmd = plan["cmd"] or test_command(pkg, cpus)   # no coverage possible: still record whether the tests pass
+    r = run(cmd, work, 1800, env={"CI": "true", **pm_env(install or {}), **plan["env"]})
+    output = r["stdout"] + "\n" + r["stderr"]
     status = "timeout" if r["timed_out"] else ("pass" if r["returncode"] == 0 else "fail")
-    return {"status": status, "runner": runner, "returncode": r["returncode"],
-            "log_tail": tail(r["stdout"] + "\n" + r["stderr"], 1500)}
+    shutil.rmtree(v8_dir, ignore_errors=True)
+    return {"status": status, "runner": runner, "returncode": r["returncode"], "command": " ".join(cmd)[:400],
+            "engine": plan["engine"], "mode": plan["mode"], "coverage_reason": plan["reason"],
+            "threshold_message": bool(re.search(r"coverage threshold|does not meet .*threshold", output, re.I)),
+            "log_tail": tail(output, 1500)}
 
 
-def select_mutation_files(work: Path, cap: int, seed: str = "ts-bench") -> tuple[list[str], int]:
-    """Production .ts files to mutate; deterministic sample when there are more than `cap`."""
-    patterns = ["src/**/*", "lib/**/*", "packages/*/src/**/*", "apps/*/src/**/*"]
-    found: set[str] = set()
-    for pat in patterns:
-        for p in work.glob(pat):
-            rel = p.relative_to(work).as_posix()
-            if p.is_file() and parsers.is_ts_source_file(rel) and not parsers.is_test_path(rel):
-                found.add(rel)
-    if not found:  # unusual layout: take every non-test TS file
-        for p in work.rglob("*"):
-            rel = p.relative_to(work).as_posix()
-            if "node_modules/" in rel or rel.startswith(("dist/", "build/", ".stryker-tmp/")):
-                continue
-            if p.is_file() and parsers.is_ts_source_file(rel) and not parsers.is_test_path(rel):
-                found.add(rel)
-    files = sorted(found)
-    total = len(files)
-    if total > cap:
-        files = sorted(sorted(files, key=lambda f: hashlib.sha1(f"{seed}:{f}".encode()).hexdigest())[:cap])
-    return files, total
+def measure_coverage(work: Path, tests: dict[str, Any]) -> dict[str, Any]:
+    """Parse the summary written by the test run into statement / branch / function / line coverage."""
+    base = {"engine": tests.get("engine"), "mode": tests.get("mode")}
+    if tests.get("status") in ("skipped", "no_test_script"):
+        return {**base, "status": "skipped", "reason": tests.get("reason") or tests.get("status")}
+    summary = read_json(RESULTS / "coverage" / "coverage-summary.json")
+    if summary is None:
+        why = tests.get("coverage_reason") or f"no coverage-summary.json was produced (tests: {tests.get('status')})"
+        return {**base, "status": "no_data", "reason": why}
+    parsed = parsers.parse_coverage_summary(summary, str(work))
+    if parsed["files_reported"] == 0:
+        return {**base, **parsed, "status": "no_ts_files",
+                "reason": "coverage report contains no production TypeScript files (tests probably run compiled JS without source maps)"}
+    return {**base, **parsed}
 
 
-def measure_mutation(work: Path, tests: dict, tsc: dict, args: argparse.Namespace) -> dict[str, Any]:
-    if args.skip_mutation:
-        return {"status": "skipped", "reason": "disabled"}
-    if tests.get("status") != "pass":
-        return {"status": "skipped", "reason": f"baseline tests: {tests.get('status')}"}
-    runner = tests.get("runner")
-    if runner not in parsers.STRYKER_RUNNERS:
-        return {"status": "skipped", "reason": f"unsupported test runner: {runner}"}
-    files, total = select_mutation_files(work, args.max_mutate_files)
-    if not files:
-        return {"status": "skipped", "reason": "no production TypeScript files"}
+# --------------------------------------------------------------------------- #
 
-    report_path = RESULTS / "mutation.json"
-    report_path.unlink(missing_ok=True)
-    conf: dict[str, Any] = {
-        "testRunner": runner,
-        "mutate": files,
-        "reporters": ["json"],
-        "jsonReporter": {"fileName": str(report_path)},
-        "coverageAnalysis": "perTest",
-        "ignoreStatic": True,
-        "timeoutMS": 10000,
-        "timeoutFactor": 2,
-        "concurrency": args.stryker_concurrency,
-        "cleanTempDir": True,
-    }
-    # The TypeScript checker aborts when the *unmutated* project has type errors,
-    # so only enable it for projects that compile cleanly with their own tsconfig.
-    if tsc.get("clean") and not tsc.get("used_fallback_config") and tsc.get("project_mode") == "project":
-        conf["checkers"] = ["typescript"]
-        conf["tsconfigFile"] = "tsconfig.json"
-    conf_path = RESULTS / "stryker.conf.json"
-    conf_path.write_text(json.dumps(conf, indent=2))
-
-    r = run([NODE_BIN / "stryker", "run", conf_path], work, args.mutation_timeout,
-            env={"NODE_OPTIONS": "--max-old-space-size=4096"})
-    shutil.rmtree(work / ".stryker-tmp", ignore_errors=True)
-    base = {"runner": runner, "files_selected": len(files), "files_available": total,
-            "typescript_checker": "checkers" in conf}
-    report = read_json(report_path)
-    if report is None:
-        status = "timeout" if r["timed_out"] else "failed"
-        return {**base, "status": status, "log_tail": tail(r["stdout"] + "\n" + r["stderr"], 2000)}
-    return {**base, **parsers.parse_stryker(report)}
+def checkpoint(result: dict[str, Any]) -> None:
+    """Atomically save progress so a kill (OOM, timeout) never loses the steps that already finished."""
+    tmp = RESULTS / "result.partial.json.tmp"
+    tmp.write_text(json.dumps(result))
+    tmp.replace(RESULTS / "result.partial.json")
 
 
 def do_measure(args: argparse.Namespace) -> dict[str, Any]:
@@ -324,12 +498,20 @@ def do_measure(args: argparse.Namespace) -> dict[str, Any]:
         "install": read_json(RESULTS / "install.json", {"status": "missing"}),
         "node": run(["node", "--version"], work, 30)["stdout"].strip(),
     }
-    result["loc"] = step(lambda: measure_loc(work))
-    result["tsc"] = step(lambda: measure_tsc(work))
-    result["eslint"] = step(lambda: measure_eslint(work))
-    result["duplication"] = step(lambda: measure_duplication(work))
-    result["tests"] = step(lambda: measure_tests(work))
-    result["mutation"] = step(lambda: measure_mutation(work, result["tests"], result["tsc"], args))
+
+    def do(name: str, fn: Callable[[], dict[str, Any]]) -> None:
+        result["_running"] = name       # if the container dies now, the host can say WHICH step killed it
+        checkpoint(result)
+        result[name] = step(fn)
+        result.pop("_running", None)
+        checkpoint(result)
+
+    do("loc", lambda: measure_loc(work))
+    do("tsc", lambda: measure_tsc(work))
+    do("eslint", lambda: measure_eslint(work))
+    do("duplication", lambda: measure_duplication(work))
+    do("tests", lambda: measure_tests(work, result["install"], args.cpus, args.skip_tests))
+    do("coverage", lambda: measure_coverage(work, result["tests"]))
     return result
 
 
@@ -340,10 +522,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("phase", choices=["install", "measure"])
     ap.add_argument("--subdir", default="")
     ap.add_argument("--install-timeout", type=int, default=1800)
-    ap.add_argument("--max-mutate-files", type=int, default=40)
-    ap.add_argument("--mutation-timeout", type=int, default=3600)
-    ap.add_argument("--stryker-concurrency", type=int, default=2)
-    ap.add_argument("--skip-mutation", action="store_true")
+    ap.add_argument("--cpus", type=float, default=0, help="CPU budget of this container (caps test workers)")
+    ap.add_argument("--skip-tests", action="store_true", help="do not run the tests (no coverage)")
     args = ap.parse_args(argv)
 
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -353,8 +533,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         res = do_measure(args)
         (RESULTS / "result.json").write_text(json.dumps(res, indent=2))
+        (RESULTS / "result.partial.json").unlink(missing_ok=True)
     print(json.dumps({k: (v.get("status") if isinstance(v, dict) else v) for k, v in res.items()
-                      if k in ("status", "install", "loc", "tsc", "eslint", "duplication", "tests", "mutation")}))
+                      if k in ("status", "install", "loc", "tsc", "eslint", "duplication", "tests", "coverage")}))
     return 0
 
 

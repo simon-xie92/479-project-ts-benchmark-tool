@@ -6,16 +6,16 @@ Design
    "what % of the pool is at least as bad as this project" (ties share the best score, so every
    project that compiles with 0 errors gets 100 on that metric, not a mid-rank).  Percentiles are
    used because the raw metrics have wildly different scales and heavy tails (errors/KLOC vs
-   mutation %), and they are robust to outliers.
+   coverage %), and they are robust to outliers.
 2. Metrics are averaged into four dimension scores:
        compilation      tsc errors/KLOC (environment errors such as "cannot find module" removed)
        quality          ESLint lint violations/KLOC  +  SonarJS smells/KLOC
        maintainability  mean cyclomatic complexity, share of functions with CC>10, duplicated lines %
-       tests            StrykerJS mutation score
+       tests            statement, branch and function coverage of the production code (one test run)
    Comment ratio is deliberately NOT scored: more comments are not better code.
-3. Two composites, because the mutation score is missing for many repos and must not be imputed:
+3. Two composites, because coverage is missing for some repos and must not be imputed:
        score_static = weighted mean of compilation + quality + maintainability   (available for all)
-       score_full   = weighted mean of all four                                  (only where Stryker ran)
+       score_full   = weighted mean of all four                                  (only where coverage was collected)
 4. Weights default to equal. They are arbitrary, so `weight_sensitivity` re-scores under
    thousands of random weightings and reports whether the human-vs-LLM conclusion survives.
 
@@ -38,7 +38,7 @@ DIMENSIONS: dict[str, list[tuple[str, str]]] = {
     "compilation": [("tsc_errors_excl_env_per_kloc", "low")],
     "quality": [("eslint_lint_per_kloc", "low"), ("eslint_smells_per_kloc", "low")],
     "maintainability": [("cyc_mean", "low"), ("cyc_share_gt10", "low"), ("dup_pct_lines", "low")],
-    "tests": [("mutation_score", "high")],
+    "tests": [("cov_statements", "high"), ("cov_branches", "high"), ("cov_functions", "high")],
 }
 STATIC = ("compilation", "quality", "maintainability")
 ALL_DIMS = tuple(DIMENSIONS)

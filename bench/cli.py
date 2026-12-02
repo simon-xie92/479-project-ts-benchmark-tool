@@ -4,7 +4,10 @@ Manual workflow (you supply the projects):
   import       turn a text file of repo links into data/repos.csv
   check        fetch every row at its pinned commit and print a pre-flight report (advisory only)
   pin          freeze every row to the exact commit it resolves to (reproducible selection)
-  run          install + measure every row inside Docker
+  run          install + measure every row inside Docker (--jobs N for parallel)
+  installs     why installs failed (cause per unit + summary)
+  status       what is pending / running / done / failed
+  stop         kill leftover containers
   analyze      scores, group / cohort / version comparisons, figures
 
 Optional discovery helpers (only if you want help finding candidates):
@@ -19,11 +22,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+import shutil
 from pathlib import Path
 
-# from . import collect as collect_mod
+from . import collect as collect_mod
 from . import importer
+from . import installdiag
 from . import provenance
 from . import runner
 from .util import read_csv, unit_id, write_csv
@@ -36,13 +40,13 @@ def _duplicates(rows: list[dict[str, str]]) -> list[str]:
 
 
 # ----------------------------------------------------------------- discovery helpers
-# def cmd_collect(a: argparse.Namespace) -> None:
-#     rows = collect_mod.collect(
-#         a.group, limit=a.limit, keywords=a.keyword or [], sort=a.sort, snapshot_before=a.snapshot_before or "",
-#         human_before=a.human_before, llm_after=a.llm_after, min_stars=a.min_stars,
-#         min_size_kb=a.min_size_kb, max_size_kb=a.max_size_kb)
-#     write_csv(a.out, rows)
-#     print(f"wrote {len(rows)} candidates to {a.out}")
+def cmd_collect(a: argparse.Namespace) -> None:
+    rows = collect_mod.collect(
+        a.group, limit=a.limit, keywords=a.keyword or [], sort=a.sort, snapshot_before=a.snapshot_before or "",
+        human_before=a.human_before, llm_after=a.llm_after, min_stars=a.min_stars,
+        min_size_kb=a.min_size_kb, max_size_kb=a.max_size_kb)
+    write_csv(a.out, rows)
+    print(f"wrote {len(rows)} candidates to {a.out}")
 
 
 def cmd_clone(a: argparse.Namespace) -> None:
@@ -158,29 +162,57 @@ def cmd_build(a: argparse.Namespace) -> None:
 
 
 def cmd_run(a: argparse.Namespace) -> None:
-    opts = runner.RunOptions(
-        image=a.image, memory=a.memory, cpus=a.cpus, install_timeout=a.install_timeout,
-        measure_timeout=a.measure_timeout, mutation_timeout=a.mutation_timeout,
-        max_mutate_files=a.max_mutate_files, stryker_concurrency=a.stryker_concurrency,
-        skip_mutation=a.skip_mutation, force=a.force)
+    if not shutil.which("docker"):
+        raise SystemExit("docker not found on PATH")
     rows = [r for r in read_csv(a.repos) if r.get("group") in ("human", "llm")]
     dups = _duplicates(rows)
     if dups:
         raise SystemExit(f"duplicate units {dups}: give repeated repos a distinct `version`")
     if a.only:
         rows = [r for r in rows if r["repo"] in a.only or unit_id(r) in a.only]
-    work = Path(a.workdir)
-    ready = []
-    for r in rows:  # sequential on purpose: `git worktree add` locks the shared clone
-        try:
-            runner.prepare_tree(r, work)
-            ready.append(r)
-        except Exception as exc:  # noqa: BLE001
-            print(f"SKIP {unit_id(r)}: {exc}")
-    print(f"running {len(ready)} unit(s) with {a.jobs} parallel job(s)")
-    with ThreadPoolExecutor(max_workers=a.jobs) as ex:
-        for msg in ex.map(lambda r: runner.run_repo(r, work / "trees", Path(a.results), opts), ready):
-            print(msg, flush=True)
+    ncpu, mem = runner.docker_resources()
+    cpus, memory, warns = runner.plan_resources(a.jobs, ncpu, mem, a.cpus, a.memory)
+    opts = runner.RunOptions(
+        image=a.image, memory=memory, cpus=cpus, install_timeout=a.install_timeout,
+        measure_timeout=a.measure_timeout, skip_tests=a.skip_tests, force=a.force, jobs=a.jobs)
+    mem_txt = f"{mem / 2**30:.1f} GiB" if mem else "unknown memory"
+    print(f"Docker offers {ncpu} CPUs / {mem_txt}.  Plan: {len(rows)} unit(s); installs {a.install_jobs} at a time; "
+          f"measuring {a.jobs} at a time, each container {cpus:g} CPUs / {memory}.")
+    for w in warns:
+        print(f"WARNING: {w}")
+    print("Progress below; per-unit logs are results/<unit>/{install,measure}.log; `python -m bench status` shows state.\n")
+    try:
+        counts = runner.run_all(rows, Path(a.workdir), Path(a.results), opts, jobs=a.jobs, install_jobs=a.install_jobs)
+    except KeyboardInterrupt:
+        raise SystemExit(130)
+    print("\nfinished: " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
+    if counts.get("failed") or counts.get("error"):
+        print("failed units are retried automatically on the next `run` (fix --jobs/--memory first if they were OOM-killed)")
+
+
+def cmd_status(a: argparse.Namespace) -> None:
+    rows = read_csv(a.repos)
+    running = runner.running_containers() if shutil.which("docker") else []
+    results = Path(a.results)
+    tally: Counter[str] = Counter()
+    print(f"{'unit':50s} {'state':12s} detail\n" + "-" * 90)
+    for row in rows:
+        uid = unit_id(row)
+        state, detail = runner.unit_status(results, uid, running)
+        tally[state] += 1
+        print(f"{uid:50.50s} {state:12s} {detail[:70]}")
+    print("\n" + ", ".join(f"{v} {k}" for k, v in sorted(tally.items())) + f"   ({len(running)} container(s) running)")
+
+
+def cmd_installs(a: argparse.Namespace) -> None:
+    rows = installdiag.collect(Path(a.results))
+    if not rows:
+        raise SystemExit(f"no install.json files under {a.results}/ (run `python -m bench run` first)")
+    print(installdiag.summarize(rows))
+
+
+def cmd_stop(a: argparse.Namespace) -> None:
+    print(f"stopped {runner.stop_containers()} ts-bench container(s)")
 
 
 def _parse_weights(text: str | None) -> dict[str, float] | None:
@@ -202,19 +234,19 @@ def main(argv: list[str] | None = None) -> None:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # s = sub.add_parser("collect")
-    # s.add_argument("--group", choices=["human", "llm"], required=True)
-    # s.add_argument("--out", required=True)
-    # s.add_argument("--limit", type=int, default=100)
-    # s.add_argument("--keyword", action="append", help='README/description search term, e.g. \'"Claude Code"\' (repeatable)')
-    # s.add_argument("--sort", choices=["stars", "updated"], default="stars")
-    # s.add_argument("--human-before", default="2021-01-01")
-    # s.add_argument("--llm-after", default="2023-01-01")
-    # s.add_argument("--min-stars", type=int, default=20)
-    # s.add_argument("--min-size-kb", type=int, default=200)
-    # s.add_argument("--max-size-kb", type=int, default=30000)
-    # s.add_argument("--snapshot-before", help="for the human group: pin to the last commit before this date")
-    # s.set_defaults(fn=cmd_collect)
+    s = sub.add_parser("collect")
+    s.add_argument("--group", choices=["human", "llm"], required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--limit", type=int, default=100)
+    s.add_argument("--keyword", action="append", help='README/description search term, e.g. \'"Claude Code"\' (repeatable)')
+    s.add_argument("--sort", choices=["stars", "updated"], default="stars")
+    s.add_argument("--human-before", default="2021-01-01")
+    s.add_argument("--llm-after", default="2023-01-01")
+    s.add_argument("--min-stars", type=int, default=20)
+    s.add_argument("--min-size-kb", type=int, default=200)
+    s.add_argument("--max-size-kb", type=int, default=30000)
+    s.add_argument("--snapshot-before", help="for the human group: pin to the last commit before this date")
+    s.set_defaults(fn=cmd_collect)
 
     s = sub.add_parser("clone")
     s.add_argument("--repos", default="data/candidates.csv")
@@ -271,17 +303,27 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--results", default="results")
     s.add_argument("--image", default="ts-bench:latest")
     s.add_argument("--only", nargs="*", help="owner/name or unit id filter (unit = owner__name[@version])")
-    s.add_argument("--jobs", type=int, default=2)
-    s.add_argument("--memory", default="8g")
-    s.add_argument("--cpus", type=float, default=4.0)
+    s.add_argument("--jobs", type=int, default=1, help="projects MEASURED in parallel (CPU-bound). Default 1")
+    s.add_argument("--install-jobs", type=int, default=4, help="projects INSTALLED in parallel (network-bound)")
+    s.add_argument("--memory", help="per measuring container, e.g. 6g. Default: 85%% of Docker's memory / --jobs")
+    s.add_argument("--cpus", type=float, help="per measuring container. Default: Docker's CPUs / --jobs")
     s.add_argument("--install-timeout", type=int, default=1800)
-    s.add_argument("--measure-timeout", type=int, default=4 * 3600)
-    s.add_argument("--mutation-timeout", type=int, default=3600)
-    s.add_argument("--max-mutate-files", type=int, default=40)
-    s.add_argument("--stryker-concurrency", type=int, default=2)
-    s.add_argument("--skip-mutation", action="store_true")
+    s.add_argument("--measure-timeout", type=int, default=9000)
+    s.add_argument("--skip-tests", action="store_true", help="do not run the tests (no coverage); fastest way to try a project")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("status", help="state of every unit in repos.csv (pending/installing/measuring/done/failed/interrupted)")
+    s.add_argument("--repos", default="data/repos.csv")
+    s.add_argument("--results", default="results")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("installs", help="why did installs fail? (cause per unit, summary, success rate per group)")
+    s.add_argument("--results", default="results")
+    s.set_defaults(fn=cmd_installs)
+
+    s = sub.add_parser("stop", help="kill every running ts-bench container (e.g. orphans from an earlier Ctrl-C)")
+    s.set_defaults(fn=cmd_stop)
 
     s = sub.add_parser("analyze")
     s.add_argument("--results", default="results")

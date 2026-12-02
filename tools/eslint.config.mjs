@@ -17,7 +17,7 @@ export default [
   {
     ignores: [
       "**/node_modules/**", "**/dist/**", "**/build/**", "**/coverage/**", "**/out/**",
-      "**/.next/**", "**/.stryker-tmp/**", "**/reports/**", "**/*.d.ts",
+      "**/.next/**", "**/reports/**", "**/*.d.ts",
       // TypeScript only: ESLint lints *.js/*.mjs/*.cjs by default, which would pull in config files.
       "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs",
     ],

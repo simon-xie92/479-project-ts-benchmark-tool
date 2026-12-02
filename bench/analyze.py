@@ -51,7 +51,11 @@ def flatten(result: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
         "basis": meta.get("basis"), "commit": meta.get("commit"), "commit_date": meta.get("commit_date"),
         "age_days": _age_days(meta.get("commit_date"), prov.get("first_commit")),
         "llm_share": prov.get("llm_share"),
-        "install_ok": _g(result, "install", "status") == "ok",
+        "install_ok": _g(result, "install", "status") in ("ok", "ok_no_scripts"),
+        "run_status": result.get("status") or "complete",   # container_failed / container_timeout = partial data only
+        "died_during": result.get("died_during"),
+        "install_status": _g(result, "install", "status"),
+        "install_pm": _g(result, "install", "package_manager"),
         # size / testability structure
         "src_loc": _g(result, "loc", "src_code"), "test_loc": _g(result, "loc", "test_code"),
         "src_files": _g(result, "loc", "src_files"), "test_files": _g(result, "loc", "test_files"),
@@ -77,18 +81,18 @@ def flatten(result: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
         "cyc_share_gt10": _g(result, "eslint", "cyclomatic", "share_gt10"),
         "dup_pct_lines": _g(result, "duplication", "pct_lines"), "dup_pct_tokens": _g(result, "duplication", "pct_tokens"),
         "dup_clones": _g(result, "duplication", "clones"),
-        # test effectiveness
+        # tests and coverage (statements / branches / functions of production TypeScript, from one test run)
         "tests_status": _g(result, "tests", "status"), "test_runner": _g(result, "tests", "runner"),
-        "mutation_status": _g(result, "mutation", "status"),
-        "mutation_score": _g(result, "mutation", "mutation_score"),
-        "mutation_score_covered": _g(result, "mutation", "mutation_score_covered"),
-        "mutants_total": _g(result, "mutation", "mutants_total"), "mutants_killed": _g(result, "mutation", "killed"),
-        "mutants_survived": _g(result, "mutation", "survived"), "mutants_no_cov": _g(result, "mutation", "no_coverage"),
-        "n_tests": _g(result, "mutation", "n_tests"),
-        "mutation_files": _g(result, "mutation", "files_mutated"),
+        "cov_status": _g(result, "coverage", "status") or ("ok" if _g(result, "coverage", "statements_pct") is not None else None),
+        "cov_engine": _g(result, "coverage", "engine"), "cov_reason": _g(result, "coverage", "reason"),
+        "cov_statements": _g(result, "coverage", "statements_pct"), "cov_branches": _g(result, "coverage", "branches_pct"),
+        "cov_functions": _g(result, "coverage", "functions_pct"), "cov_lines": _g(result, "coverage", "lines_pct"),
+        "cov_files": _g(result, "coverage", "files_reported"), "cov_files_uncovered": _g(result, "coverage", "files_uncovered"),
+        "run_jobs": _g(meta, "options", "jobs"), "run_cpus": _g(meta, "options", "cpus"),
     }
-    if row["mutation_score"] is not None and row["mutation_status"] in (None, "ok"):
-        row["mutation_status"] = "ok"  # Stryker success has no explicit status key
+    src_files = _g(result, "loc", "src_files")
+    # share of production files the coverage report knows about: low = the report silently omits files, inflating coverage
+    row["cov_files_fraction"] = round(row["cov_files"] / src_files, 3) if (row["cov_files"] is not None and src_files) else None
     return row
 
 
@@ -108,7 +112,7 @@ NUMERIC_METRICS = [
     "tsc_errors_per_kloc", "tsc_errors_excl_env_per_kloc",
     "eslint_lint_per_kloc", "eslint_smells_per_kloc",
     "cyc_mean", "cyc_p90", "cyc_share_gt10", "dup_pct_lines", "comment_ratio",
-    "test_to_src_loc", "src_loc", "age_days", "mutation_score", "mutation_score_covered",
+    "test_to_src_loc", "src_loc", "age_days", "cov_statements", "cov_branches", "cov_functions", "cov_files_fraction",
 ]
 
 
@@ -203,11 +207,12 @@ PLOT_METRICS = [
     ("tsc_errors_per_kloc", "tsc errors / KLOC"), ("eslint_per_kloc", "ESLint violations / KLOC"),
     ("cyc_mean", "mean cyclomatic complexity"), ("cyc_p90", "p90 cyclomatic complexity"),
     ("dup_pct_lines", "duplicated lines (%)"), ("comment_ratio", "comment / code ratio"),
-    ("test_to_src_loc", "test LOC / source LOC"), ("mutation_score", "mutation score (%)"),
+    ("test_to_src_loc", "test LOC / source LOC"), ("cov_statements", "statement coverage (%)"),
+    ("cov_branches", "branch coverage (%)"), ("cov_functions", "function coverage (%)"),
 ]
-SCORE_PLOT = [("score_static", "score (static)"), ("score_full", "score (full, incl. mutation)"),
+SCORE_PLOT = [("score_static", "score (static)"), ("score_full", "score (full, incl. coverage)"),
               ("s_compilation", "compilation"), ("s_quality", "quality"),
-              ("s_maintainability", "maintainability"), ("s_tests", "test effectiveness")]
+              ("s_maintainability", "maintainability"), ("s_tests", "test coverage")]
 
 
 def _order(cohorts: Sequence[str]) -> list[str]:
@@ -238,7 +243,7 @@ def _boxgrid(df: pd.DataFrame, cols: list[tuple[str, str]], by: str, groups: Seq
 
 
 def plot(df: pd.DataFrame, path: Path, by: str = "group", groups: Sequence[str] = ("human", "llm")) -> None:
-    _boxgrid(df, PLOT_METRICS, by, groups, (2, 4), path)
+    _boxgrid(df, PLOT_METRICS, by, groups, (2, 5), path)
 
 
 def plot_scores(df: pd.DataFrame, path: Path, by: str = "cohort") -> None:
@@ -292,7 +297,7 @@ def main(results_dir: str = "results", compares: Sequence[tuple[str, str]] | Non
     print(f"\n{len(df)} units | groups: {df.group.value_counts().to_dict()} | cohorts: {df.cohort.value_counts().to_dict()}")
     cov = df.groupby("cohort").agg(units=("slug", "count"), installed=("install_ok", "sum"), tsc=("tsc_errors", "count"),
                                    eslint=("eslint_total", "count"), dup=("dup_pct_lines", "count"),
-                                   mutation=("mutation_score", "count"), scored=("score_static", "count"),
+                                   coverage=("cov_statements", "count"), scored=("score_static", "count"),
                                    scored_full=("score_full", "count"))
     print("\npipeline coverage per cohort (units with a value):\n" + cov.to_string())
 
@@ -329,4 +334,14 @@ def main(results_dir: str = "results", compares: Sequence[tuple[str, str]] | Non
 
     plot(df, rd / "figures" / "metrics.png")
     plot_scores(df, rd / "figures" / "scores.png")
+    engines = df.dropna(subset=["cov_engine"]).groupby(["cohort", "cov_engine"]).size()
+    if engines.index.get_level_values("cov_engine").nunique() > 1:
+        print("\nNOTE: coverage was collected with different engines (istanbul = jest, v8 = vitest, c8 = others): " +
+              ", ".join(f"{c}/{e}: {n}" for (c, e), n in engines.items()) +
+              ". The three agree on what is covered but count branches slightly differently; check `cov_engine` before "
+              "comparing groups, or restrict a comparison to one engine.")
+    thin = df[(df.cov_files_fraction.notna()) & (df.cov_files_fraction < 0.5)]
+    if len(thin):
+        print(f"\nWARNING: for {len(thin)} unit(s) the coverage report covers < 50% of the production files "
+              f"({', '.join(thin.slug.astype(str))}); files never loaded by a test may be missing, which inflates coverage.")
     print(f"\nwrote {rd / 'summary.csv'} + stats_*.csv / scores_*.csv / weight_sensitivity_*.csv + figures/")

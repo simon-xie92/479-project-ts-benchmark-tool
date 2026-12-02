@@ -9,6 +9,7 @@ import math
 import os
 import re
 import statistics
+from pathlib import Path
 from collections import Counter
 from typing import Any, Iterable
 
@@ -230,54 +231,60 @@ def parse_jscpd(report: dict[str, Any]) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# Stryker
+# coverage
 # --------------------------------------------------------------------------- #
 
-def parse_stryker(report: dict[str, Any]) -> dict[str, Any]:
-    """Mutation score using Stryker's own definition.
+COVERAGE_METRICS = ("statements", "branches", "functions", "lines")
 
-    detected   = Killed + Timeout
-    undetected = Survived + NoCoverage
-    invalid    = CompileError + RuntimeError  (excluded)
-    score      = detected / (detected + undetected)
-    covered    = detected / (detected + Survived)   (ignores un-covered code)
+
+def parse_coverage_summary(summary: dict[str, Any], root: str) -> dict[str, Any]:
+    """Aggregate an istanbul-style `coverage-summary.json` (written by jest, vitest and c8).
+
+    Totals are recomputed here, over production TypeScript files inside `root` only, instead of trusting the
+    report's own `total`, which also counts test files, JS config files and other packages of a monorepo.
+    A metric with nothing to count (e.g. no branches at all) is None, not 100 %: istanbul writes "Unknown".
     """
-    counts: Counter[str] = Counter()
-    for f in (report.get("files") or {}).values():
-        for m in f.get("mutants", []):
-            counts[m.get("status", "Unknown")] += 1
-    detected = counts["Killed"] + counts["Timeout"]
-    undetected = counts["Survived"] + counts["NoCoverage"]
-    covered = detected + counts["Survived"]
-    n_tests = sum(len(tf.get("tests", [])) for tf in (report.get("testFiles") or {}).values())
-    return {
-        "files_mutated": len(report.get("files") or {}),
-        "mutants_total": sum(counts.values()),
-        "killed": counts["Killed"],
-        "survived": counts["Survived"],
-        "no_coverage": counts["NoCoverage"],
-        "timeout": counts["Timeout"],
-        "invalid": counts["CompileError"] + counts["RuntimeError"],
-        "ignored": counts["Ignored"],
-        "mutation_score": round(100 * detected / (detected + undetected), 2) if detected + undetected else None,
-        "mutation_score_covered": round(100 * detected / covered, 2) if covered else None,
-        "n_tests": n_tests or None,
-    }
+    agg = {m: [0, 0] for m in COVERAGE_METRICS}  # covered, total
+    files = uncovered = 0
+    for path, info in summary.items():
+        if path == "total" or not isinstance(info, dict):
+            continue
+        rel = (os.path.relpath(path, root) if os.path.isabs(path) else path).replace("\\", "/")
+        if rel.startswith("..") or "node_modules/" in rel or not is_ts_source_file(rel) or is_test_path(rel):
+            continue
+        files += 1
+        for m in COVERAGE_METRICS:
+            d = info.get(m) or {}
+            agg[m][0] += int(d.get("covered") or 0)
+            agg[m][1] += int(d.get("total") or 0)
+        if int((info.get("statements") or {}).get("covered") or 0) == 0:
+            uncovered += 1
+    out: dict[str, Any] = {"files_reported": files, "files_uncovered": uncovered}
+    for m, (cov, tot) in agg.items():
+        out[f"{m}_covered"], out[f"{m}_total"] = cov, tot
+        out[f"{m}_pct"] = round(100 * cov / tot, 2) if tot else None
+    return out
 
 
 # --------------------------------------------------------------------------- #
 # package.json helpers
 # --------------------------------------------------------------------------- #
 
-STRYKER_RUNNERS = ("jest", "vitest", "mocha", "jasmine")
+KNOWN_RUNNERS = ("vitest", "jest", "mocha", "jasmine", "ava", "tap")
 
 
-def detect_test_runner(pkg: dict[str, Any]) -> str | None:
-    """Pick the test runner StrykerJS should drive (None = unsupported/unknown)."""
+def detect_test_runner(pkg: dict[str, Any], root_files: Iterable[str] = ()) -> str | None:
+    """Best guess of the test runner: the test script first, then dependencies, then config files.
+
+    Jest and Vitest need their own coverage integration (they run code in a sandbox); everything else is
+    covered by wrapping the test command in c8, so None ("unknown") is not a dead end any more.
+    """
     script = (pkg.get("scripts") or {}).get("test", "") or ""
-    for name in STRYKER_RUNNERS:
+    for name in KNOWN_RUNNERS:
         if re.search(rf"\b{name}\b", script):
             return name
+    if re.search(r"\bnode\b.*--test\b|\btsx\b.*--test\b", script):
+        return "node:test"
     deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
     if "vitest" in deps:
         return "vitest"
@@ -287,4 +294,13 @@ def detect_test_runner(pkg: dict[str, Any]) -> str | None:
         return "mocha"
     if "jasmine" in deps or "jasmine-core" in deps:
         return "jasmine"
+    if "ava" in deps:
+        return "ava"
+    if "tap" in deps:
+        return "tap"
+    names = {Path(f).name for f in root_files}
+    for runner, patterns in (("vitest", r"^vitest\.(config|workspace)\."), ("jest", r"^jest\.config\."),
+                             ("mocha", r"^\.mocharc\.")):
+        if any(re.match(patterns, n) for n in names):
+            return runner
     return None
