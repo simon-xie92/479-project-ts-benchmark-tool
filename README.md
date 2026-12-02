@@ -277,7 +277,7 @@ over 1000 random weightings; `share_B_higher`, `share_A_higher` (fraction of wei
 `stats_versions.csv` (same project, older vs newer): `metric`, `n_pairs`, `median_old`, `median_new`, `median_diff` (new - old),
 `share_newer_higher`, `p_wilcoxon`, `p_holm`.
 
-## What is measured (your proposal table → implementation)
+## What is measured
 
 | Dimension | Tool | Fields in `result.json` / `summary.csv` |
 |---|---|---|
